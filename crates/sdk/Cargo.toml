@@ -59,6 +59,7 @@ tracing-subscriber = { workspace = true, default-features = false, features = ["
 url = { workspace = true }
 
 [dev-dependencies]
+tower = { workspace = true }
 
 # The platform verifier uses bundled roots on wasm32, rather than OS trust.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -56,7 +56,11 @@ tokio = { version = "1.53.3", features = [
 ] }
 tokio-test = "0.4"
 futures-util = "0.3"
-tower-http = { version = "0.6", features = [
+tower = { version = "0.5.3", features = ["util"] }
+# 0.6.1+ reads compressed output into body chunks of up to 4 KiB; earlier
+# compression middleware yielded ~64-byte chunks, which can reach HTTP/2
+# clients as excessive small DATA frames (hasura/graphql-engine#10955).
+tower-http = { version = "0.6.11", features = [
   "cors",
   "limit",
   "trace",
