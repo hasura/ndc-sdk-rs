@@ -342,6 +342,7 @@ where
         .layer(CompressionLayer::new().quality(tower_http::CompressionLevel::Precise(1)))
 }
 
+#[allow(clippy::result_large_err)]
 fn auth_handler(
     service_token_secret: Option<String>,
 ) -> impl Fn(&mut Request<Body>) -> std::result::Result<(), axum::response::Response> + Clone {
@@ -896,6 +897,110 @@ mod tests {
         assert!(error.is_request());
 
         Ok(())
+    }
+
+    /// The compression layer must hand compressed responses to the HTTP server in
+    /// large body chunks rather than tiny encoder chunks. Tiny chunks can reach
+    /// HTTP/2 clients such as v3-engine as excessive small DATA frames
+    /// (hasura/graphql-engine#10955). This checks body chunks at the router
+    /// boundary; it does not observe HTTP/2 DATA frames on the wire, whose size
+    /// also depends on the HTTP server, flow control, and any intermediaries.
+    #[tokio::test]
+    async fn compressed_relational_responses_use_large_body_chunks(
+    ) -> std::result::Result<(), Box<dyn Error + Send + Sync>> {
+        use tower::ServiceExt as _;
+
+        const MIN_NON_FINAL_CHUNK_BYTES: usize = 1024;
+
+        let rows = pseudo_random_rows(8_000);
+        let make_router = || {
+            create_router::<RelationalConnector>(
+                ServerState::new(
+                    (),
+                    TestSetup::<RelationalConnector> {
+                        state: TestState {
+                            relational_rows: rows.clone(),
+                            stream_rows: vec![],
+                        },
+                    },
+                    Registry::new(),
+                ),
+                None,
+                None,
+            )
+        };
+
+        for encoding in ["zstd", "gzip"] {
+            let request = Request::builder()
+                .method(http::Method::POST)
+                .uri("/query/relational")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT_ENCODING, encoding)
+                .body(Body::from(serde_json::to_vec(&sample_relational_query())?))?;
+
+            let response = make_router().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(http::header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok()),
+                Some(encoding)
+            );
+
+            let mut chunk_sizes = Vec::new();
+            let mut body = response.into_body().into_data_stream();
+            while let Some(chunk) = body.next().await {
+                chunk_sizes.push(chunk?.len());
+            }
+
+            assert!(
+                chunk_sizes.len() > 2,
+                "{encoding}: expected a multi-chunk compressed body, got {chunk_sizes:?}"
+            );
+            let (_final_chunk, non_final_chunks) = chunk_sizes
+                .split_last()
+                .expect("body has at least one chunk");
+            assert!(
+                non_final_chunks
+                    .iter()
+                    .all(|&size| size >= MIN_NON_FINAL_CHUNK_BYTES),
+                "{encoding}: non-final compressed body chunks must be at least {MIN_NON_FINAL_CHUNK_BYTES} bytes, got {chunk_sizes:?}"
+            );
+        }
+
+        // The compressed body still round-trips through a decompressing HTTP client.
+        let server = TestServer::new(make_router()).await?;
+        let response = server
+            .post_json("/query/relational", &sample_relational_query())
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<RelationalQueryResponse>().await?,
+            RelationalQueryResponse { rows }
+        );
+
+        Ok(())
+    }
+
+    /// Rows of poorly compressible text, so compressed responses span many chunks.
+    fn pseudo_random_rows(count: usize) -> Vec<Vec<serde_json::Value>> {
+        use std::fmt::Write as _;
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        (0..count)
+            .map(|index| {
+                let mut text = String::with_capacity(64);
+                for _ in 0..4 {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    write!(text, "{seed:016x}").expect("writing to a String cannot fail");
+                }
+                vec![json!(index), json!(text)]
+            })
+            .collect()
     }
 
     fn empty_capabilities() -> ndc_models::Capabilities {
